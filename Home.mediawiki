@@ -1,3 +1,571 @@
-Welcome to the common_analyses wiki!
+===== Methods for GATK SNP calling (Haplotype Caller) =====
 
-=====test=====
+==== Overview ====
+
+=== 1. Prepare Reference Sequence ===
+
+<sxh bash; title: 00_PrepareRef_GATK.sh>
+#!/bin/bash
+# Prepares the Reference Genome for mapping as well as for using it with GATK pipeline
+# You need to supply the referece genome as REF below
+module load picard_tools
+module load samtools
+module load bwa
+module load parallel
+REF="$1"
+parallel <<FIL
+java -Xmx100G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar CreateSequenceDictionary \
+  REFERENCE=${REF} \
+  OUTPUT=${REF%.*}.dict
+samtools faidx ${REF}
+bwa index -a bwtsw ${REF}
+FIL
+</sxh>
+
+
+=== 2. Mapping Reads using BWA mem ===
+
+<sxh bash; title: 01_Mapping_GATK.sh>
+#!/bin/bash
+module load bwa
+module load samtools
+R1="$1"
+R2=$(echo ${R1} | sed 's/_R1_/_R2_/g')
+OUTNAME=$(echo ${R1} | cut -f 1 -d "_")
+REF="/data003/GIF/software/arnstrm/20150413_Graham_SoybeanFST/01_DATA/B_REF/Gmax_275_v2.0.fa"
+# change the above three variables to fit your data
+${PDIR}/bwa mem -t 16 -M   ${REF} ${R1} ${R2} > ${OUTNAME}.sam
+</sxh>
+
+=== 3. Data Cleanup ===
+To cleanup the data and make it ready to run GATK. This script will run the complete Data Cleanup part of the GATK best practices pipeline (Sort, Clean, MarkDuplicates, Add ReadGroups and Indel realigner). You'll need to provide:
+  - Alignment files in BAM format (for each line separately) with names formated as uniquename_otherinfo.bam unique name shouldn't have any underscores in them, otherinfo added will be used for the readgroup [REQUIRED]
+  - Reference genome in FASTA format (should be the same that was used for mapping) [REQUIRED]
+
+<sxh bash; title: 02_DataCleanup_GATK.sh>
+FILE="$1"
+REF="/home/arnstrm/arnstrm/20150413_Graham_SoybeanFST/01_DATA/B_REF/Gmax_275_v2.0.fa"
+SAMPLE=$(echo ${FILE} |cut -d "_" -f 1)
+UNIT=$(echo ${FILE} |cut -d "_" -f 2)
+
+## Sorting BAM file
+echo ${TMPDIR};
+java -Xmx100G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar SortSam \
+  INPUT=${FILE} \
+  OUTPUT=${TMPDIR}/${FILE%.*}_picsort.bam \
+  SORT_ORDER=coordinate \
+  MAX_RECORDS_IN_RAM=5000000 || {
+  echo >&2 sorting failed for $FILE
+  exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_picsort.bam $PBS_O_WORKDIR/
+## Cleaning Alignment file
+java -Xmx100G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar CleanSam \
+  TMP_DIR=${TMPDIR} \
+  INPUT=${TMPDIR}/${FILE%.*}_picsort.bam \
+  OUTPUT=${TMPDIR}/${FILE%.*}_picsort_cleaned.bam \
+  MAX_RECORDS_IN_RAM=5000000 || {
+  echo >&2 cleaning failed for $FILE
+  exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_picsort_cleaned.bam $PBS_O_WORKDIR/
+## Marking Duplicates
+java -Xmx100G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar MarkDuplicates \
+  TMP_DIR=${TMPDIR} \
+  INPUT=${TMPDIR}/${FILE%.*}_picsort_cleaned.bam \
+  OUTPUT=${TMPDIR}/${FILE%.*}_dedup.bam \
+  METRICS_FILE=${TMPDIR}/${FILE%.*}_metrics.txt \
+  ASSUME_SORTED=true \
+  REMOVE_DUPLICATES=true \
+  MAX_RECORDS_IN_RAM=5000000 || {
+  echo >&2 deduplicating failed for $FILE
+  exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_metrics.txt $PBS_O_WORKDIR/
+cp ${TMPDIR}/${FILE%.*}_dedup.bam $PBS_O_WORKDIR/
+## Adding RG info
+java -Xmx100G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar AddOrReplaceReadGroups \
+  TMP_DIR=${TMPDIR} \
+  INPUT=${TMPDIR}/${FILE%.*}_dedup.bam \
+  OUTPUT=${TMPDIR}/${FILE%.*}_dedup_RG.bam \
+  RGID=${SAMPLE} RGLB=SoyBean \
+  RGPL=illumina \
+  RGPU=${UNIT} \
+  RGSM=${SAMPLE} \
+  MAX_RECORDS_IN_RAM=5000000 \
+  CREATE_INDEX=true || {
+  echo >&2 RG adding failed for $FILE
+  exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_dedup_RG.bam* $PBS_O_WORKDIR/
+## Indel Realigner: create intervals
+java -Xmx60G -jar $GATK \
+  -T RealignerTargetCreator \
+  -R ${REF} \
+  -I ${TMPDIR}/${FILE%.*}_dedup_RG.bam \
+  -o ${TMPDIR}/${FILE%.*}_target_intervals.list || {
+echo >&2 Target intervels list generation failed for $FILE
+exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_target_intervals.list $PBS_O_WORKDIR/
+## Indel Realigner: write realignments
+java -Xmx60G -jar $GATK \
+  -T IndelRealigner \
+  -R ${REF} \
+  -I ${TMPDIR}/${FILE%.*}_dedup_RG.bam \
+  -targetIntervals ${TMPDIR}/${FILE%.*}_target_intervals.list \
+  -o ${TMPDIR}/${FILE%.*}_realigned.bam || {
+echo >&2 Indel realignment failed for $FILE
+exit 1
+}
+cp ${TMPDIR}/${FILE%.*}_realigned.bam $PBS_O_WORKDIR/
+echo "All done!"
+</sxh>
+
+
+=== 4. Base Recalibration ===
+This step can be skipped if you don't have golden SNPs. If available this step will recalibrate the alignment based on validated SNPs (error correction). If you don't have golden SNPs, you can still perform this step, but only after you run the first round of GATK (and selecting high quality SNPs from it)
+<sxh bash; title: 03_BaseRecalibrator.sh>
+#!/bin/bash
+module load R
+module load gatk
+module load java/1.7
+GATK="/data003/GIF/software/packages/gatk/3.3"
+KNOWN_VCF="/home/arnstrm/arnstrm/20150413_Graham_SoybeanFST/03_BAM/Soybean_SNPs_119_lines_gatk_htc_only_snps_filtered_pass.vcf"
+REFERENCE="/home/arnstrm/arnstrm/20150413_Graham_SoybeanFST/01_DATA/B_REF/Gmax_275_v2.0.fa"
+FILE="$1"
+java -Xmx60G -jar ${GATK}/GenomeAnalysisTK.jar \
+    -T BaseRecalibrator \
+    -R ${REFERENCE} \
+    -I ${FILE} \
+    -knownSites ${KNOWN_VCF} \
+    -o ${FILE%.*}_recal_data.table || {
+echo >&2 recal data table generation failed for $FILE
+exit 1
+}
+java -Xmx60G -jar ${GATK}/GenomeAnalysisTK.jar \
+    -T BaseRecalibrator \
+    -R ${REFERENCE} \
+    -I ${FILE} \
+    -knownSites ${KNOWN_VCF} \
+    -BQSR ${FILE%.*}_recal_data.table \
+    -o ${FILE%.*}_post_recal_data.table || {
+echo >&2 post recal data table generation failed for $FILE
+exit 1
+}
+java -jar ${GATK}/GenomeAnalysisTK.jar \
+    -T AnalyzeCovariates \
+    -R ${REFERENCE} \
+    -before ${FILE%.*}_recal_data.table \
+    -after ${FILE%.*}_post_recal_data.table \
+    -plots ${FILE%.*}_recalibration_plots.pdf || {
+echo >&2 recal plots generation failed for $FILE
+exit 1
+}
+java -Xmx60G -jar ${GATK}/GenomeAnalysisTK.jar \
+    -T PrintReads \
+    -R ${REFERENCE} \
+    -I ${FILE} \
+    -BQSR ${FILE%.*}_recal_data.table \
+    -o ${FILE%.*}_recal_reads.bam || {
+echo >&2 writing recal bam failed for $FILE
+exit 1
+}
+java -Xmx60G -jar /data003/GIF/software/packages/picard_tools/1.130/picard.jar BuildBamIndex \
+    INPUT=${FILE%.*}_recal_reads.bam \
+    OUTPUT=${FILE%.*}_recal_reads.bai || {
+echo >&2 recal bam indexing failed for $FILE
+exit 1
+}
+</sxh>
+
+=== 5. Running GATK (Haplotype Caller) ====
+
+This step needs little preparation. First you need to create intervals to feed them manually. I did this using Bedtools, you can do this with simple Unix commands as well
+<sxh bash>
+fasta_length.py genome.fa > genome_length.txt
+module load bedtools
+# convert to windows and add 1 to the starting base (this avoids overlap between co-ordinates)
+bedtools makewindows -w 100000 -g genome_length.txt |  awk '{print $1"\t"$2+1"\t"$3}' > genome_100kb_coords.bed
+sed -i 's/\t/:/1' genome_100kb_coords.bed
+sed -i 's/\t/-/1' genome_100kb_coords.bed
+</sxh>
+Next create an array of all the BAM files that you need to run the commands for 
+<sxh bash>
+unset -v bamfiles
+bamfiles=(*_recal_reads.bam)
+for bam in ${bamfiles[@]}; do \
+echo -en "-I ${bam} "; \
+done > temp
+</sxh>
+You'll have to copy the output of this loop for the next loop <fc #ff0000>(fixed to do this automatically!)</fc>
+
+Now create list of commands for running them parallelly on numerous processors.
+<sxh bash>
+while read line; do \
+g=$(echo $line |sed 's/:/_/g' | sed 's/-/_/g'); \
+echo -n "java -Xmx16g -Djava.io.tmpdir=\${TMPDIR} -jar /data003/GIF/software/packages/gatk/3.3/GenomeAnalysisTK.jar -T HaplotypeCaller \
+-R /data003/GIF/software/arnstrm/20150413_Graham_SoybeanFST/01_DATA/B_REF/Gmax_275_v2.0.fa \
+$(cat temp) \
+-L "${line}" --genotyping_mode DISCOVERY -stand_emit_conf 10 -stand_call_conf 30 -o \${TMPDIR}/"${g}".vcf;"; \
+echo "mv \${TMPDIR}/"${g}".vcf \$PBS_O_WORKDIR/" ; \
+done<reference_500kb_coords.bed > gatk.cmds
+</sxh>
+
+You can run this in a PBS script using "Parallel". Typical PBS submission script will look like this:
+<sxh bash; title: gatk.sub>
+#!/bin/bash
+#PBS -q batch
+#PBS -l nodes=50:ppn=16
+#PBS -l walltime=48:00:00
+#PBS -N GATK
+#PBS -o ${PBS_JOBNAME}.o${PBS_JOBID} -e ${PBS_JOBNAME}.e${PBS_JOBID}
+#PBS -m ae -M arnstrm@gmail.com
+cd $PBS_O_WORKDIR
+ulimit -s unlimited
+chmod g+rw ${PBS_JOBNAME}.[eo]${PBS_JOBID}
+module use /data003/GIF/software/modules
+module load parallel
+module load java/1.7.0_76
+which java
+parallel --jobs 8 --sshloginfile $PBS_NODEFILE \
+  --joblog gatk_progress_00.log --workdir $PWD < gatk.cmds
+ssh condo "qstat -f ${PBS_JOBID} |head"
+</sxh>
+This will use 50 nodes with 16 processors each. Because of memory requirement, it will only run 8 jobs per node (so a total of 400 jobs will be running).
+
+<note important>For some reason, loaded modules doesn't get transmitted across all the nodes when using GNU parallel. Easiest way to fix this is by adding them to your ''.bashrc'' instead of the sub file. In this case, if you don't add ''module load java/1.7.0_76'' to your ''.bashrc'', you will get "//ERROR MESSAGE: Couldn't decrypt AWS keys, something is wrong with the GATK distribution//" error, since it can't find the correct java required to run GATK</note>
+
+=== 6. Post-processing ===
+
+You can concatenate, sort and filter the VCF file to continue with the processing
+<sxh bash>
+vcffiles=(*.vcf) 
+module load vcftools
+vcf-concat ${vcffiles[@]} >> ../combined_final.vcf
+
+<sxh bash; title: 05_FilterSNP.sh>
+RAW="combined_variants.vcf"
+REFERENCE="/data003/GIF/software/arnstrm/20150413_Graham_SoybeanFST/01_DATA/B_REF/Gmax_275_v2.0.fa"
+MAXDEPTH=19950
+GATK="/data003/GIF/software/packages/gatk/3.3"
+cat ${RAW} | vcf-sort -t $TMPDIR -p 16 -c > ${RAW}_sorted.vcf
+java -Xmx120g -Djava.io.tmpdir=$TMPDIR -jar ${GATK}/GenomeAnalysisTK.jar \
+  -T SelectVariants \
+  -R ${REFERENCE} \
+  -V ${RAW%.*}_sorted.vcf \
+  -selectType SNP \
+  -o ${RAW%.*}_sorted_SNPs.vcf
+
+java -Xmx120g -Djava.io.tmpdir=$TMPDIR -jar ${GATK}/GenomeAnalysisTK.jar \
+  -T VariantFiltration \
+  -R ${REFERENCE} \
+  -V ${RAW%.*}_sorted_SNPs.vcf \
+  --filterExpression "QD < 2.0 || FS > 60.0 || MQ < 40.0 || MQRankSum < -12.5 || ReadPosRankSum < -8.0 || DP > ${MAXDEPTH}" \
+  --filterName "FAIL" \
+  -o ${RAW%.*}_sorted_filtered_SNPs.vcf
+
+java -Xmx120g -Djava.io.tmpdir=$TMPDIR -jar ${GATK}/GenomeAnalysisTK.jar \
+  -T SelectVariants \
+  -R ${REFERENCE} \
+  -V ${RAW%.*}_sorted.vcf \
+  -selectType INDEL \
+  -o ${RAW%.*}_sorted_indels.vcf
+
+java -Xmx120g -Djava.io.tmpdir=$TMPDIR -jar ${GATK}/GenomeAnalysisTK.jar \
+  -T VariantFiltration \
+  -R ${REFERENCE} \
+  -V ${RAW%.*}_sorted_indels.vcf \
+  --filterExpression "QD < 2.0 || FS > 200.0 || ReadPosRankSum < -20.0" \
+  --filterName "FAIL" \
+  -o ${RAW%.*}_sorted_filtered_indels.vcf
+</sxh>
+
+The criteria used for filtering is as follows:
+
+^ Criteria ^ Exclude if ^ Meaning ^
+| QualByDepth (QD) | ''QD < 2.0'' | variant confidence (from the QUAL field) divided by the unfiltered depth of non-reference samples |
+| FisherStrand (FS) | ''FS > 60.0'' | Phred-scaled p-value using Fisher’s Exact Test to detect strand bias |
+| RMSMappingQuality (MQ) | ''MQ < 40.0'' | Root Mean Square of the mapping quality of the reads across all samples |
+| MappingQualityRankSumTest (MQRankSum) | ''MQRankSum < -12.5'' | u-based z-approximation from the Mann-Whitney Rank Sum Test for mapping qualities |
+| ReadPosRankSumTest (ReadPosRankSum) | ''ReadPosRankSum < -8.0'' | u-based z-approximation from the Mann-Whitney Rank Sum Test for the distance from the end of the read for reads with the alternate allele |
+| Coverage (DP) | ''DP > (sd of DP *5)'' | Total depth of coverage per sample and over all samples |
+
+
+
+=== 7. Re-running GATK (Haplotype Caller) ====
+
+Once you have the base recalibrated bam files, re run the step 5 again, using the new bam files. If you are satisfied with the results, you can stop here. Else you can re run another round (step 6,7 and 5).
+
+
+==== Running Bayescan ====
+
+Steps overview:
+  * Perform VCF pre-processing steps (Done by Andrew), like phase-imputing, het filtering etc.
+  * Split them based on chromosomes
+  * Create a pop file (2 main groups to be compared for Fst stats)
+  * Create a spid file (configuration file for PGDspider to convert from VCF to Bayes)
+  * Run conversion VCF to bayes
+  * Run Bayescan
+  * Plot statistics
+
+
+=== Splitting VCF file ===
+
+After generating the list of Chromosome name from the VCF file, you can either grep the lines or use the VCFtools for seperating them to different chromosomes. Here I used VCFtools as follows:
+
+<sxh bash>
+# get names for the chromosomes
+cut -f 1 combined_variants_r2_sorted_filtered_SNPs.HetFiltered.h.nodups.phasedandimputed.vcf | \
+sort |\
+uniq |\
+grep -v "^#" |\
+grep -v "scaffold" > chr_names.txt
+
+# generate commands for VCFTools
+while read line; do \
+echo "vcftools \
+--vcf combined_variants_r2_sorted_filtered_SNPs.HetFiltered.h.nodups.phasedandimputed.vcf \
+--chr $line \
+--recode \
+--recode-INFO-all \
+--out combined_$line"
+done >> cmds_to_split_vcf_chr.txt
+
+# submit commands as a parallel job
+parallel \
+--jobs 16 \
+--sshloginfile $PBS_NODEFILE \
+--joblog split_chr.log \
+--workdir $PWD < cmds_to_split_vcf_chr.txt
+</sxh>
+
+
+=== Create Population files ===
+
+Based on Li's groupings (see email sub: "Re: Files" by Li), pop file was created with following contents
+
+<sxh bash; title: pop_group.txt; collapse:true>
+5601T pop1
+88788 pop1
+Bragg pop1
+Braxton pop1
+Brim pop1
+CNS pop1
+Centennial pop1
+Clemson pop1
+Cook pop1
+Davis pop1
+Dillon pop1
+Dorman pop1
+Essex pop1
+Forrest pop1
+Gasoy17 pop1
+Haberlandt pop1
+Hagood pop1
+Holladay pop1
+Hood pop1
+Hutcheson pop1
+Jackson pop1
+Kanro pop1
+NCRaleign pop1
+NCRoy pop1
+Ogden pop1
+Ralsoy pop1
+Ransom pop1
+Roanoke pop1
+Tokyo pop1
+Volstate pop1
+York pop1
+Young pop1
+180501 pop2
+506-13640-2 pop2
+5M20-2-5-2 pop2
+A3127 pop2
+Adams pop2
+Amcor pop2
+Amsoy pop2
+Anderson pop2
+Beeson pop2
+Blackhawk pop2
+Bonus pop2
+CL0J173-6-8 pop2
+Calland pop2
+Capital pop2
+Century pop2
+Chippewa pop2
+Clark pop2
+Corsoy pop2
+Cumberland pop2
+Douglas pop2
+Dunfield pop2
+Ford pop2
+Harcor pop2
+Harosoy pop2
+Hawkeye pop2
+Hill pop2
+IA3023 pop2
+Kent pop2
+LD00-3309 pop2
+LD01-5907 pop2
+LD02-4485 pop2
+LD02-9050 pop2
+LG00-3372 pop2
+LG03-2979 pop2
+LG03-3191 pop2
+LG04-4717 pop2
+LG04-6000 pop2
+LG05-4292 pop2
+LG05-4317 pop2
+LG05-4464 pop2
+LG05-4832 pop2
+LG90-2550 pop2
+LG92-1255 pop2
+LG94-1128 pop2
+LG94-1906 pop2
+LG97-7012 pop2
+LG98-1605 pop2
+Lawrence pop2
+Lee pop2
+Lincoln pop2
+Magellan pop2
+Mandarin pop2
+Maverick pop2
+Merit pop2
+Mukden pop2
+NE3001 pop2
+Oakland pop2
+PI398 pop2
+PI404 pop2
+PI427 pop2
+PI437 pop2
+PI507 pop2
+PI518 pop2
+PI561 pop2
+PI574 pop2
+Pella pop2
+Perry pop2
+Pickett pop2
+Prohio pop2
+Richland pop2
+S-100 pop2
+S06-13640 pop2
+Shelby pop2
+Skylla pop2
+TN05-3027 pop2
+Tracy pop2
+U03-100612 pop2
+Wayne pop2
+Williams pop2
+Williams82 pop2
+Woodworth pop2
+Zane pop2
+mguisler.Clark pop2
+</sxh>
+
+=== Creating spid file ===
+
+Spid file is needed for PGDSpider to convert VCF to bayescan format. Easiest way to generate it is to download GUI version (available on Windows/Mac) and check/uncheck options to save it as spid file. The spid file will also have the population grouping file spcified to it. Out file looks like this:
+
+<sxh bash; title:vcf_bayescan_group.spid; gutter: false>
+# spid-file generated: Mon Oct 27 15:45:37 CDT 2014
+# VCF Parser questions
+PARSER_FORMAT=VCF
+# Only output SNPs with a phred-scaled quality of at least:
+VCF_PARSER_QUAL_QUESTION=
+# Select population definition file:
+VCF_PARSER_POP_FILE_QUESTION=/data003/GIF/arnstrm/20150413_Graham_SoybeanFST/05_BAYESCAN/pop_group.txt
+# What is the ploidy of the data?
+VCF_PARSER_PLOIDY_QUESTION=DIPLOID
+# Do you want to include a file with population definitions?
+VCF_PARSER_POP_QUESTION=true
+# Output genotypes as missing if the phred-scale genotype quality is below:
+VCF_PARSER_GTQUAL_QUESTION=
+# Do you want to include non-polymorphic SNPs?
+VCF_PARSER_MONOMORPHIC_QUESTION=false
+# Only output following individuals (ind1, ind2, ind4, ...):
+VCF_PARSER_IND_QUESTION=
+# Only input following regions (refSeqName:start:end, multiple regions: whitespace separated):
+VCF_PARSER_REGION_QUESTION=
+# Output genotypes as missing if the read depth of a position for the sample is below:
+VCF_PARSER_READ_QUESTION=
+# Take most likely genotype if "PL" or "GL" is given in the genotype field?
+VCF_PARSER_PL_QUESTION=false
+# Do you want to exclude loci with only missing data?
+VCF_PARSER_EXC_MISSING_LOCI_QUESTION=false
+# GESTE / BayeScan Writer questions
+WRITER_FORMAT=GESTE_BAYE_SCAN
+# Specify which data type should be included in the GESTE / BayeScan file  (GESTE / BayeScan can only analyze one data type per file):
+GESTE_BAYE_SCAN_WRITER_DATA_TYPE_QUESTION=MICROSAT
+</sxh> 
+
+
+=== Run VCF to BAYES format conversion ===
+
+Since multiple instances of PGDSpider can't be run from a single installation source, you need to create sub-directory for each chromosome to run them simultaneously. I used following steps to do it:
+
+<sxh bash>
+# create dir for each chromosome:
+for f in combined_Chr*; do \
+g=$(echo ${f%%.*} | cut -f 2 -d "_"); \
+mkdir $g; \
+mv $f $g/;  
+done
+
+# copy spid file for each dir
+for f in Chr??; do \
+cp vcf_bayescan_group.spid $f/; \
+done
+
+# download PGDSpider program
+wget http://www.cmpg.unibe.ch/software/PGDSpider/PGDSpider_2.0.8.3.zip
+unzip PGDSpider_2.0.8.3.zip
+rm PGDSpider_2.0.8.3.zip
+rm -rf PGDSpider_2.0.8.3/examples
+
+# copy PGDSpider to each dir
+for f in Chr??; do cp -R PGDSpider_2.0.8.3 $f/; done
+
+# generate commands for conversion
+for f in $(pwd -P)/Chr??; do \
+echo "java -Xmx8g -Xms1g -jar $f/PGDSpider_2.0.8.3/PGDSpider2-cli.jar \
+-inputfile $f/combined_$(basename ${f%.*}).recode.vcf \
+-inputformat VCF \
+-outputfile $f/$(basename ${f%.*}).bayes \
+-outputformat Arlequin \
+-spid $f/vcf_bayescan_group.spid"; \
+done > cmds_to_convert_vcf2bayes.txt
+
+# run them in parallel
+parallel \
+--jobs 16 \
+--sshloginfile $PBS_NODEFILE \
+--joblog convert_vcf2bayes.log \
+--workdir $PWD < cmds_to_convert_vcf2bayes.txt
+</sxh>
+
+
+=== Running Bayescan ====
+
+First create output dir for each sub-dirs (chrs) and then run the command.
+
+<sxh bash>
+# create dir
+for f in $(pwd -P)/Chr??; do \
+mkdir -p $f/$(basename ${f%.*}); \
+done
+
+# create commands list
+for f in $(pwd -P)/Chr??; do \
+echo "bayescan $f/$(basename ${f%.*}).bayes -od $f/$(basename ${f%.*}) -threads 8"; \
+done > cmds_to_runBayescan.txt
+
+# run it in parallel
+parallel \
+--jobs 2 \
+--sshloginfile $PBS_NODEFILE \
+--joblog runBayescan.log \
+--workdir $PWD < cmds_to_runBayescan.txt
+</sxh>
+
+=== Plots ===
